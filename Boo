@@ -227,8 +227,11 @@ local function restoreFallback(model, hideAgain)
 	end
 end
 
-local function revealGhost(model)
+local function revealGhost(model, force)
 	if not model or not model:IsA("Model") or not model.Parent or model == LocalPlayer.Character then return end
+	if force and not useNative and fallbackRecords[model] then
+		restoreFallback(model, false)
+	end
 	if useNative then
 		pcall(Native.showGhost, model)
 		pcall(Native.startPulse, model)
@@ -269,22 +272,29 @@ local function hideAll()
 end
 
 local wasInMatch = false
-local function syncGhosts()
+local outOfMatchSince = nil
+
+local function syncGhosts(forceRefresh)
 	if not isInMatch() then
 		if wasInMatch then
-			wasInMatch = false
-			hideAll()
+			outOfMatchSince = outOfMatchSince or os.clock()
+			if os.clock() - outOfMatchSince >= 0.35 then
+				wasInMatch = false
+				outOfMatchSince = nil
+				hideAll()
+			end
 		end
 		return
 	end
 
+	outOfMatchSince = nil
 	wasInMatch = true
 	clearGhostMarkers()
 	for _, model in ipairs(CollectionService:GetTagged(GHOST_TAG)) do
 		if model ~= LocalPlayer.Character and model:IsA("Model") then
 			local head = model:FindFirstChild("Head")
-			if not shown[model] or (head and head:IsA("BasePart") and head.Transparency >= 0.99) then
-				revealGhost(model)
+			if forceRefresh or not shown[model] or (head and head:IsA("BasePart") and head.Transparency >= 0.99) then
+				revealGhost(model, forceRefresh)
 			end
 		end
 	end
@@ -308,10 +318,10 @@ end
 table.insert(conns, CollectionService:GetInstanceAddedSignal(GHOST_TAG):Connect(function(inst)
 	if not isInMatch() then return end
 	task.defer(function()
-		if isInMatch() then revealGhost(inst) end
+		if isInMatch() then revealGhost(inst, true) end
 	end)
 	task.delay(0.15, function()
-		if isInMatch() then revealGhost(inst) end
+		if isInMatch() then revealGhost(inst, true) end
 	end)
 end))
 
@@ -321,7 +331,17 @@ table.insert(conns, CollectionService:GetInstanceRemovedSignal(GHOST_TAG):Connec
 end))
 
 table.insert(conns, LocalPlayer.CharacterAdded:Connect(function()
-	task.delay(0.25, syncGhosts)
+	table.clear(shown)
+	outOfMatchSince = nil
+	task.defer(function()
+		syncGhosts(true)
+	end)
+	task.delay(0.25, function()
+		syncGhosts(true)
+	end)
+	task.delay(0.75, function()
+		syncGhosts(true)
+	end)
 end))
 
 table.insert(conns, RunService.Heartbeat:Connect(function()
@@ -347,11 +367,11 @@ table.insert(conns, RunService.Heartbeat:Connect(function()
 
 	if now - lastSync >= SYNC_INTERVAL then
 		lastSync = now
-		syncGhosts()
+		syncGhosts(false)
 	end
 end))
 
-syncGhosts()
+syncGhosts(true)
 
 env.__SHOW_GHOSTS_UNLOAD = function()
 	for _, c in ipairs(conns) do
