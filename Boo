@@ -1,383 +1,103 @@
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
-if type(env.__SHOW_GHOSTS_UNLOAD) == "function" then
-	pcall(env.__SHOW_GHOSTS_UNLOAD)
-end
+if type(env.__GHOST_UNLOAD) == "function" then pcall(env.__GHOST_UNLOAD) end
 
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
-local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
+local LP = Players.LocalPlayer
+local PGui = LP:FindFirstChildOfClass("PlayerGui")
+local TAG = "Ghost"
+local Fns = {}
 
-local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then return end
-
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 10)
-
-local GhostConfig, GhostsScript
-pcall(function()
-	local systems = ReplicatedStorage:WaitForChild("Systems", 10)
-	GhostConfig = require(
-		systems:WaitForChild("Character", 10)
-			:WaitForChild("QualityOfLife", 10)
-			:WaitForChild("DeathScreen", 10)
-			:WaitForChild("DeathChoice", 10)
-			:WaitForChild("Config", 10)
-	)
-	GhostsScript = systems:WaitForChild("Player", 10)
-		:WaitForChild("Game", 10)
-		:WaitForChild("Ghosts", 10)
-end)
-
-local GHOST_TAG = (GhostConfig and GhostConfig.GhostTag) or "Ghost"
-local GHOST_COLOR = (GhostConfig and GhostConfig.GhostColor) or Color3.fromRGB(185, 220, 255)
-local GHOST_TRANSPARENCY = (GhostConfig and GhostConfig.GhostTransparency) or 0.45
-local PULSE_AMOUNT = (GhostConfig and GhostConfig.PulseAmount) or 0.12
-local PULSE_MIN = (GhostConfig and GhostConfig.PulseSpeed and GhostConfig.PulseSpeed.Min) or 1.5
-local PULSE_MAX = (GhostConfig and GhostConfig.PulseSpeed and GhostConfig.PulseSpeed.Max) or 3.0
-local SYNC_INTERVAL = 0.5
-
-local Native = {}
-local function resolveNative()
-	if typeof(getconnections) ~= "function" or typeof(debug) ~= "table" or typeof(debug.getupvalues) ~= "function" then
-		return false
+local function scan(fn, d)
+	if type(fn) ~= "function" or d > 3 then return end
+	local ok, n = pcall(debug.info, fn, "n")
+	if ok and (n == "showGhost" or n == "hideGhost" or n == "startPulse" or n == "stopPulse") then Fns[n] = fn end
+	local uOk, ups = pcall(debug.getupvalues, fn)
+	if uOk and type(ups) == "table" then
+		for _, v in pairs(ups) do if type(v) == "function" then scan(v, d + 1) end end
 	end
-
-	local visited = {}
-	local function scan(fn, depth)
-		if type(fn) ~= "function" or visited[fn] or depth > 3 then return end
-		visited[fn] = true
-
-		local okName, name = pcall(function() return debug.info(fn, "n") end)
-		if okName and (name == "showGhost" or name == "hideGhost" or name == "startPulse" or name == "stopPulse") then
-			Native[name] = fn
-		end
-
-		local okUp, ups = pcall(debug.getupvalues, fn)
-		if okUp and type(ups) == "table" then
-			for _, v in pairs(ups) do
-				if type(v) == "function" then
-					scan(v, depth + 1)
-				end
-			end
-		end
-	end
-
-	for _, sig in ipairs({
-		CollectionService:GetInstanceAddedSignal(GHOST_TAG),
-		CollectionService:GetInstanceRemovedSignal(GHOST_TAG),
-	}) do
-		local ok, list = pcall(getconnections, sig)
-		if ok and type(list) == "table" then
-			for _, conn in ipairs(list) do
-				if conn and type(conn.Function) == "function" then
-					scan(conn.Function, 0)
-				end
-			end
-		end
-	end
-
-	return Native.showGhost ~= nil
-		and Native.hideGhost ~= nil
-		and Native.startPulse ~= nil
-		and Native.stopPulse ~= nil
 end
 
-local useNative = resolveNative()
-local fallbackRecords = {}
-local shown = setmetatable({}, { __mode = "k" })
-local rng = Random.new()
+if typeof(getconnections) == "function" and typeof(debug) == "table" then
+	for _, sig in ipairs({ CollectionService:GetInstanceAddedSignal(TAG), CollectionService:GetInstanceRemovedSignal(TAG) }) do
+		for _, c in ipairs(getconnections(sig)) do
+			if type(c.Function) == "function" then scan(c.Function, 0) end
+		end
+	end
+end
 
-local function isInMatch()
-	local char = LocalPlayer.Character
-	if not char or char:HasTag(GHOST_TAG) then return false end
+if not (Fns.showGhost and Fns.hideGhost and Fns.startPulse and Fns.stopPulse) then return end
 
+local function inMatch()
+	local char = LP.Character
 	local pf = Workspace:FindFirstChild("Players")
-	if not pf then return false end
-
-	local parent = char.Parent
-	if parent ~= pf:FindFirstChild("Killers") and parent ~= pf:FindFirstChild("Survivors") then
-		return false
-	end
-
 	local map = Workspace:FindFirstChild("Map")
-	local ingame = map and map:FindFirstChild("Ingame")
-	return ingame ~= nil and ingame:FindFirstChild("Map") ~= nil
+	local ing = map and map:FindFirstChild("Ingame")
+	if not char or char:HasTag(TAG) or not pf or not ing or not ing:FindFirstChild("Map") then return false end
+	return char.Parent == pf:FindFirstChild("Killers") or char.Parent == pf:FindFirstChild("Survivors")
 end
 
-local function clearGhostMarkers()
-	if not PlayerGui then return end
-	for _, child in ipairs(PlayerGui:GetChildren()) do
-		if child.Name == "GhostMarker" and child:IsA("BillboardGui") then
-			pcall(function() child:Destroy() end)
-		end
+local function clearMarkers(m)
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BillboardGui") then pcall(function() d:Destroy() end) end
 	end
-end
-
-local function isSkippedPart(part)
-	local name = part.Name:lower()
-	return name == "humanoidrootpart"
-		or name == "visibilitydetector"
-		or name:find("hitbox", 1, true) ~= nil
-		or name:find("collider", 1, true) ~= nil
-end
-
-local function applyFallbackItem(rec, inst)
-	if inst:IsA("Clothing") or inst:IsA("ShirtGraphic") or inst:IsA("SurfaceAppearance") then
-		if rec.stashed[inst] == nil then
-			rec.stashed[inst] = inst.Parent
-			pcall(function() inst.Parent = nil end)
-		end
-		return
-	end
-
-	if not inst:IsA("BasePart") or isSkippedPart(inst) or rec.parts[inst] then return end
-
-	if typeof(getconnections) == "function" then
-		local ok, list = pcall(function()
-			return getconnections(inst:GetPropertyChangedSignal("Transparency"))
-		end)
-		if ok and type(list) == "table" then
-			for _, c in ipairs(list) do
-				if c and c.Enabled then
-					pcall(function() c:Disable() end)
-					table.insert(rec.disabledConns, c)
-				end
+	if PGui then
+		for _, g in ipairs(PGui:GetChildren()) do
+			if g:IsA("BillboardGui") and (g.Name:lower():find("ghost") or g.Adornee == m or (g.Adornee and g.Adornee:IsDescendantOf(m))) then
+				pcall(function() g:Destroy() end)
 			end
 		end
 	end
-
-	local info = {
-		color = inst.Color,
-		speed = rng:NextNumber(PULSE_MIN, PULSE_MAX),
-		phase = rng:NextNumber(0, math.pi * 2),
-	}
-	if inst:IsA("MeshPart") then
-		info.texture = inst.TextureID
-		pcall(function() inst.TextureID = "" end)
-	end
-
-	rec.parts[inst] = info
-	pcall(function()
-		inst.Color = GHOST_COLOR
-		inst.Transparency = GHOST_TRANSPARENCY
-	end)
 end
 
-local function applyFallback(model)
-	if fallbackRecords[model] then return end
-	local rec = { parts = {}, stashed = {}, disabledConns = {} }
-	fallbackRecords[model] = rec
-
-	for _, desc in ipairs(model:GetDescendants()) do
-		applyFallbackItem(rec, desc)
-	end
-	rec.descConn = model.DescendantAdded:Connect(function(desc)
-		if fallbackRecords[model] == rec then
-			applyFallbackItem(rec, desc)
-		end
-	end)
-
-	local template = GhostsScript and GhostsScript:FindFirstChild("GhostGlow")
-	local glow = template and template:Clone() or Instance.new("Highlight")
-	if not template then
-		glow.Name = "GhostGlow"
-		glow.FillColor = GHOST_COLOR
-		glow.OutlineColor = Color3.fromRGB(235, 248, 255)
-		glow.FillTransparency = 0.65
-		glow.OutlineTransparency = 0.25
-		glow.DepthMode = Enum.HighlightDepthMode.Occluded
-	end
-	glow.Adornee = model
-	glow.Enabled = true
-	glow.Parent = model
-	rec.glow = glow
-end
-
-local function restoreFallback(model, hideAgain)
-	local rec = fallbackRecords[model]
-	if not rec then return end
-	fallbackRecords[model] = nil
-
-	if rec.descConn then pcall(function() rec.descConn:Disconnect() end) end
-	if rec.glow then pcall(function() rec.glow:Destroy() end) end
-
-	for part, info in pairs(rec.parts) do
-		if part and part.Parent then
-			pcall(function()
-				part.Color = info.color
-				if info.texture and part:IsA("MeshPart") then
-					part.TextureID = info.texture
-				end
-				if hideAgain then
-					part.Transparency = 1
-				end
-			end)
-		end
-	end
-
-	for obj, origParent in pairs(rec.stashed) do
-		if origParent and origParent.Parent then
-			pcall(function() obj.Parent = origParent end)
-		end
-	end
-
-	for _, c in ipairs(rec.disabledConns) do
-		pcall(function() c:Enable() end)
-	end
-end
-
-local function revealGhost(model, force)
-	if not model or not model:IsA("Model") or not model.Parent or model == LocalPlayer.Character then return end
-	if force and not useNative and fallbackRecords[model] then
-		restoreFallback(model, false)
-	end
-	if useNative then
-		pcall(Native.showGhost, model)
-		pcall(Native.startPulse, model)
-		clearGhostMarkers()
+local function toggle(m, show)
+	if not m or not m:IsA("Model") or m == LP.Character then return end
+	if show and inMatch() then
+		pcall(Fns.showGhost, m)
+		pcall(Fns.startPulse, m)
+		clearMarkers(m)
 	else
-		applyFallback(model)
-	end
-	shown[model] = true
-end
-
-local function concealGhost(model)
-	if not model or not model:IsA("Model") then return end
-	local char = LocalPlayer.Character
-	if model == char or (char and char:HasTag(GHOST_TAG)) then
-		if not useNative then restoreFallback(model, false) end
-		shown[model] = nil
-		return
-	end
-
-	if useNative then
-		pcall(Native.stopPulse, model)
-		if model.Parent and model:HasTag(GHOST_TAG) then
-			pcall(Native.hideGhost, model)
-		end
-	else
-		restoreFallback(model, model.Parent ~= nil and model:HasTag(GHOST_TAG))
-	end
-	shown[model] = nil
-end
-
-local function hideAll()
-	for _, model in ipairs(CollectionService:GetTagged(GHOST_TAG)) do
-		concealGhost(model)
-	end
-	for model in pairs(shown) do
-		concealGhost(model)
+		pcall(Fns.stopPulse, m)
+		if m.Parent and m:HasTag(TAG) then pcall(Fns.hideGhost, m) end
 	end
 end
 
-local wasInMatch = false
-local outOfMatchSince = nil
-
-local function syncGhosts(forceRefresh)
-	if not isInMatch() then
-		if wasInMatch then
-			outOfMatchSince = outOfMatchSince or os.clock()
-			if os.clock() - outOfMatchSince >= 0.35 then
-				wasInMatch = false
-				outOfMatchSince = nil
-				hideAll()
-			end
-		end
-		return
-	end
-
-	outOfMatchSince = nil
-	wasInMatch = true
-	clearGhostMarkers()
-	for _, model in ipairs(CollectionService:GetTagged(GHOST_TAG)) do
-		if model ~= LocalPlayer.Character and model:IsA("Model") then
-			local head = model:FindFirstChild("Head")
-			if forceRefresh or not shown[model] or (head and head:IsA("BasePart") and head.Transparency >= 0.99) then
-				revealGhost(model, forceRefresh)
-			end
-		end
-	end
+local function sync()
+	local ok = inMatch()
+	for _, m in ipairs(CollectionService:GetTagged(TAG)) do toggle(m, ok) end
 end
 
-local conns = {}
-local lastSync = 0
+local charConn
+local function hookChar(c)
+	if charConn then charConn:Disconnect() end
+	if c then charConn = c:GetPropertyChangedSignal("Parent"):Connect(function() task.defer(sync) end) end
+	task.defer(sync)
+end
 
-if PlayerGui then
-	table.insert(conns, PlayerGui.ChildAdded:Connect(function(child)
-		if child.Name == "GhostMarker" and child:IsA("BillboardGui") and isInMatch() then
+local conns = {
+	CollectionService:GetInstanceAddedSignal(TAG):Connect(function(m) task.defer(toggle, m, true) end),
+	CollectionService:GetInstanceRemovedSignal(TAG):Connect(function(m) task.defer(toggle, m, false) end),
+	LP.CharacterAdded:Connect(hookChar),
+}
+
+if PGui then
+	table.insert(conns, PGui.ChildAdded:Connect(function(g)
+		if g:IsA("BillboardGui") and inMatch() then
 			task.defer(function()
-				if child.Parent then
-					pcall(function() child:Destroy() end)
+				if g.Name:lower():find("ghost") or (g.Adornee and CollectionService:HasTag(g.Adornee, TAG)) or (g.Adornee and g.Adornee:FindFirstAncestorWhichIsA("Model") and CollectionService:HasTag(g.Adornee:FindFirstAncestorWhichIsA("Model"), TAG)) then
+					pcall(function() g:Destroy() end)
 				end
 			end)
 		end
 	end))
 end
 
-table.insert(conns, CollectionService:GetInstanceAddedSignal(GHOST_TAG):Connect(function(inst)
-	if not isInMatch() then return end
-	task.defer(function()
-		if isInMatch() then revealGhost(inst, true) end
-	end)
-	task.delay(0.15, function()
-		if isInMatch() then revealGhost(inst, true) end
-	end)
-end))
+hookChar(LP.Character)
 
-table.insert(conns, CollectionService:GetInstanceRemovedSignal(GHOST_TAG):Connect(function(inst)
-	if not useNative then restoreFallback(inst, false) end
-	shown[inst] = nil
-end))
-
-table.insert(conns, LocalPlayer.CharacterAdded:Connect(function()
-	table.clear(shown)
-	outOfMatchSince = nil
-	task.defer(function()
-		syncGhosts(true)
-	end)
-	task.delay(0.25, function()
-		syncGhosts(true)
-	end)
-	task.delay(0.75, function()
-		syncGhosts(true)
-	end)
-end))
-
-table.insert(conns, RunService.Heartbeat:Connect(function()
-	local now = os.clock()
-
-	if not useNative and next(fallbackRecords) ~= nil then
-		for model, rec in pairs(fallbackRecords) do
-			if not model.Parent then
-				restoreFallback(model, false)
-			else
-				for part, info in pairs(rec.parts) do
-					if part and part.Parent then
-						part.Transparency = math.clamp(
-							GHOST_TRANSPARENCY + math.sin(now * info.speed + info.phase) * PULSE_AMOUNT,
-							0.1,
-							0.92
-						)
-					end
-				end
-			end
-		end
-	end
-
-	if now - lastSync >= SYNC_INTERVAL then
-		lastSync = now
-		syncGhosts(false)
-	end
-end))
-
-syncGhosts(true)
-
-env.__SHOW_GHOSTS_UNLOAD = function()
-	for _, c in ipairs(conns) do
-		pcall(function() c:Disconnect() end)
-	end
-	table.clear(conns)
-	hideAll()
-	env.__SHOW_GHOSTS_UNLOAD = nil
+env.__GHOST_UNLOAD = function()
+	if charConn then charConn:Disconnect() end
+	for _, c in ipairs(conns) do c:Disconnect() end
+	for _, m in ipairs(CollectionService:GetTagged(TAG)) do toggle(m, false) end
+	env.__GHOST_UNLOAD = nil
 end
